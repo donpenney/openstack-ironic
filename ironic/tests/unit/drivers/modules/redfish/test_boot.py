@@ -1194,25 +1194,24 @@ class RedfishVirtualMediaBootTestCase(db_base.DbTestCase):
             mock_prepare_boot_iso.return_value = 'image-url'
             mock_prepare_disk.return_value = 'cd-url'
 
-            with mock.patch.object(
-                    redfish_boot, '_wait_for_deployment_media', autospec=True):
-                task.driver.boot.prepare_instance(task)
+            task.driver.boot.prepare_instance(task)
 
             mock_clean_up_instance.assert_called_once_with(mock.ANY, task)
 
             mock_prepare_boot_iso.assert_called_once_with(task, d_info)
             mock_prepare_disk.assert_called_once_with(task, configdrive)
 
-            mock__eject_vmedia.assert_not_called()
+            mock__eject_vmedia.assert_has_calls([
+                mock.call(task, managers, sushy.VIRTUAL_MEDIA_CD),
+                mock.call(task, managers, sushy.VIRTUAL_MEDIA_USBSTICK),
+            ])
 
             mock__insert_vmedia.assert_has_calls([
                 mock.call(task, managers,
                           'image-url', sushy.VIRTUAL_MEDIA_CD,
-                          username=None, password=None,
-                          preserve_existing=True),
+                          username=None, password=None),
                 mock.call(task, managers,
-                          'cd-url', sushy.VIRTUAL_MEDIA_USBSTICK,
-                          preserve_existing=True),
+                          'cd-url', sushy.VIRTUAL_MEDIA_USBSTICK),
             ])
 
             mock_node_set_boot_device.assert_called_once_with(
@@ -1358,6 +1357,7 @@ class RedfishVirtualMediaBootTestCase(db_base.DbTestCase):
             task.node.driver_internal_info = d_i_info
             i_info = task.node.instance_info
             i_info['configdrive'] = {'meta_data': {}}
+            i_info['ramdisk_configuration_required'] = True
             task.node.instance_info = i_info
 
             mock_build_configdrive.return_value = configdrive
@@ -3897,6 +3897,7 @@ class RamdiskMediaOwnershipTestCase(db_base.DbTestCase):
         with task_manager.acquire(self.context, self.node.uuid) as task:
             task.node.set_instance_info(
                 'configdrive', 'https://example.com/attempt/config.iso')
+            task.node.set_instance_info('ramdisk_configuration_required', True)
             task.node.save()
             self.assertRaisesRegex(
                 exception.InstanceDeployFailure, 'BMC rejected insertion',
@@ -3938,3 +3939,120 @@ class RamdiskMediaOwnershipTestCase(db_base.DbTestCase):
             self.assertRaises(exception.InstanceDeployFailure,
                               task.driver.boot.prepare_instance, task)
             mock_eject.assert_not_called()
+
+    @mock.patch.object(redfish_boot, '_wait_for_deployment_media',
+                       autospec=True)
+    @mock.patch.object(redfish_boot.RedfishVirtualMediaBoot,
+                       '_eject_all', autospec=True)
+    def test_legacy_active_adoption_preserves_unrecorded_media(
+            self, mock_eject, mock_wait):
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.provision_state = states.ACTIVE
+            task.node.deploy_interface = 'ramdisk'
+            task.node.instance_info = {
+                'capabilities': {'boot_option': 'ramdisk'},
+                'configdrive': 'https://example.com/legacy-config.iso'}
+            task.driver.boot.prepare_instance(task)
+            self.assertNotIn('ramdisk_virtual_media',
+                             task.node.driver_internal_info)
+            mock_eject.assert_not_called()
+            mock_wait.assert_not_called()
+
+    @mock.patch.object(redfish_boot.RedfishVirtualMediaBoot,
+                       '_eject_all', autospec=True)
+    def test_required_active_adoption_rejects_missing_identity(
+            self, mock_eject):
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.provision_state = states.ACTIVE
+            task.node.deploy_interface = 'ramdisk'
+            task.node.instance_info = {
+                'capabilities': {'boot_option': 'ramdisk'},
+                'configdrive': 'https://example.com/config.iso',
+                'ramdisk_configuration_required': True}
+            self.assertRaisesRegex(
+                exception.InstanceDeployFailure, 'deployment identity',
+                task.driver.boot.prepare_instance, task)
+            mock_eject.assert_not_called()
+
+    @mock.patch.object(redfish_boot, '_insert_vmedia', autospec=True)
+    @mock.patch.object(redfish_boot, '_eject_vmedia', autospec=True)
+    @mock.patch.object(image_utils, 'prepare_configdrive_image', autospec=True)
+    def test_legacy_attachment_keeps_existing_lifecycle(
+            self, mock_prepare, mock_eject, mock_insert):
+        mock_prepare.return_value = 'legacy-published-config.iso'
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.set_instance_info(
+                'configdrive', 'https://example.com/legacy-config.iso')
+            task.driver.boot._attach_configdrive(task, [])
+            mock_eject.assert_called_once_with(
+                task, [], sushy.VIRTUAL_MEDIA_USBSTICK)
+            mock_insert.assert_called_once_with(
+                task, [], 'legacy-published-config.iso',
+                sushy.VIRTUAL_MEDIA_USBSTICK)
+            self.assertNotIn('ramdisk_virtual_media',
+                             task.node.driver_internal_info)
+
+    @mock.patch.object(redfish_boot, '_eject_deployment_media', autospec=True)
+    @mock.patch.object(redfish_boot, '_eject_vmedia', autospec=True)
+    @mock.patch.object(image_utils, 'cleanup_disk_image', autospec=True)
+    @mock.patch.object(image_utils, 'cleanup_iso_image', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_legacy_cleanup_needs_no_new_ownership_records(
+            self, mock_system, mock_iso, mock_config, mock_eject, mock_owned):
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.deploy_interface = 'ramdisk'
+            task.node.instance_info = {
+                'capabilities': {'boot_option': 'ramdisk'},
+                'configdrive': 'https://example.com/legacy-config.iso'}
+            task.driver.boot._eject_all(task)
+            managers = mock_system.return_value.managers
+            mock_eject.assert_has_calls([
+                mock.call(task, managers, sushy.VIRTUAL_MEDIA_CD),
+                mock.call(task, managers, sushy.VIRTUAL_MEDIA_USBSTICK)])
+            mock_config.assert_called_once_with(task, prefix='configdrive')
+            mock_iso.assert_called_once_with(task)
+            mock_owned.assert_not_called()
+
+    @mock.patch.object(redfish_boot, '_eject_deployment_media', autospec=True)
+    @mock.patch.object(redfish_boot, '_eject_vmedia', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_required_cleanup_does_not_fall_back_to_type_wide_ejection(
+            self, mock_system, mock_eject, mock_owned):
+        mock_owned.side_effect = exception.InstanceDeployFailure(
+            'Unowned media prevents cleanup')
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.deploy_interface = 'ramdisk'
+            task.node.instance_info = {
+                'capabilities': {'boot_option': 'ramdisk'},
+                'configdrive': 'https://example.com/config.iso',
+                'ramdisk_configuration_required': True}
+            self.assertRaises(exception.InstanceDeployFailure,
+                              task.driver.boot._eject_all, task)
+            mock_owned.assert_called_once_with(
+                task, mock_system.return_value.managers, set())
+            mock_eject.assert_not_called()
+
+    @mock.patch.object(redfish_boot, '_eject_deployment_media', autospec=True)
+    @mock.patch.object(redfish_boot, '_eject_vmedia', autospec=True)
+    @mock.patch.object(image_utils, 'cleanup_disk_image', autospec=True)
+    @mock.patch.object(image_utils, 'cleanup_iso_image', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_persisted_ownership_controls_cleanup_after_request_is_removed(
+            self, mock_system, mock_iso, mock_config, mock_eject, mock_owned):
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.deploy_interface = 'ramdisk'
+            task.node.instance_info = {
+                'capabilities': {'boot_option': 'ramdisk'}}
+            task.node.set_driver_internal_info('ramdisk_virtual_media', {
+                'boot': 'boot.iso', 'configdrive': 'config.iso'})
+            task.node.save()
+            task.driver.boot._eject_all(task)
+            mock_owned.assert_called_once_with(
+                task, mock_system.return_value.managers,
+                {'boot.iso', 'config.iso'})
+            mock_eject.assert_not_called()
+            mock_config.assert_called_once_with(task, prefix='configdrive')
+            mock_iso.assert_called_once_with(task)
+            task.node.refresh()
+            self.assertNotIn('ramdisk_virtual_media',
+                             task.node.driver_internal_info)

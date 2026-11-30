@@ -998,6 +998,10 @@ class TestListNodes(test_api_base.BaseApiTest):
     def test_get_ramdisk_media_fingerprints_preserve_redaction(self):
         node = obj_utils.create_test_node(
             self.context,
+            instance_info={
+                'configdrive': 'https://images.example.com/private.iso',
+                'ramdisk_configuration_required': True,
+            },
             driver_internal_info={
                 'ramdisk_virtual_media': {
                     'configdrive': 'https://images.example.com/private.iso',
@@ -1009,6 +1013,9 @@ class TestListNodes(test_api_base.BaseApiTest):
         response = self.get_json(
             '/nodes/%s' % node.uuid,
             headers={api_base.Version.string: '1.93'})
+        self.assertIs(True,
+                      response['instance_info']['ramdisk_configuration_required'])
+        self.assertEqual('******', response['instance_info']['configdrive'])
         media = response['driver_internal_info']['ramdisk_virtual_media']
         self.assertEqual('******', media['configdrive'])
         self.assertEqual('******', media['configdrive_source'])

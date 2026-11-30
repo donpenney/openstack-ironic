@@ -142,10 +142,54 @@ class RamdiskDeployTestCase(db_base.DbTestCase):
         self.node.set_instance_info('configdrive', 'meow')
         self.node.save()
         with task_manager.acquire(self.context, self.node.uuid) as task:
-            self.assertRaises(exception.InvalidParameterValue,
-                              task.driver.deploy.deploy, task)
-            mock_image_info.assert_not_called()
-            mock_warning.assert_not_called()
+            self.assertIsNone(task.driver.deploy.deploy(task))
+            mock_image_info.assert_called_once_with(task, ipxe_enabled=False)
+            mock_warning.assert_called_once()
+
+    @mock.patch.object(manager_utils, 'node_power_action', autospec=True)
+    @mock.patch.object(pxe.PXEBoot, 'validate', autospec=True)
+    def test_required_configdrive_rejects_unsupported_interface(
+            self, mock_validate, mock_power):
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.instance_info['ramdisk_configuration_required'] = True
+            for configdrive in (None, 'https://example/config.iso'):
+                with self.subTest(configdrive=configdrive):
+                    task.node.instance_info['configdrive'] = configdrive
+                    self.assertRaises(exception.InvalidParameterValue,
+                                      task.driver.deploy.validate, task)
+                    self.assertRaises(exception.InvalidParameterValue,
+                                      task.driver.deploy.deploy, task)
+            mock_validate.assert_not_called()
+            mock_power.assert_not_called()
+
+    @mock.patch.object(manager_utils, 'node_power_action', autospec=True)
+    def test_required_configdrive_cannot_be_omitted(self, mock_power):
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.instance_info['ramdisk_configuration_required'] = True
+            with mock.patch.object(task.driver.boot, 'capabilities',
+                                   ['ramdisk_boot',
+                                    'ramdisk_boot_configdrive']):
+                self.assertRaisesRegex(
+                    exception.InvalidParameterValue,
+                    'configuration drive is required',
+                    task.driver.deploy.deploy, task)
+            mock_power.assert_not_called()
+
+    @mock.patch.object(pxe.PXEBoot, 'validate', autospec=True)
+    def test_legacy_configdrive_validation_keeps_warning_only_contract(
+            self, mock_validate):
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.instance_info['configdrive'] = 'https://example/config.iso'
+            task.driver.deploy.validate(task)
+            mock_validate.assert_called_once_with(mock.ANY, task)
+
+    def test_required_configdrive_flag_must_be_boolean(self):
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            for value in ('false', 'true', 1):
+                task.node.instance_info[
+                    'ramdisk_configuration_required'] = value
+                self.assertRaises(exception.InvalidParameterValue,
+                                  task.driver.deploy.validate, task)
 
     @mock.patch.object(manager_utils, 'node_power_action', autospec=True)
     @mock.patch.object(pxe.PXEBoot, 'prepare_instance', autospec=True)
@@ -263,12 +307,9 @@ class RamdiskDeployTestCase(db_base.DbTestCase):
         self.node.instance_info = i_info
         self.node.save()
         mock_warning.reset_mock()
-        mock_image_info.reset_mock()
         with task_manager.acquire(self.context, self.node.uuid) as task:
-            self.assertRaises(exception.InvalidParameterValue,
-                              task.driver.deploy.deploy, task)
-            mock_image_info.assert_not_called()
-            mock_warning.assert_not_called()
+            self.assertIsNone(task.driver.deploy.deploy(task))
+            self.assertTrue(mock_warning.called)
 
     @mock.patch.object(agent_base, 'get_steps', autospec=True)
     def test_get_clean_steps(self, mock_get_steps):

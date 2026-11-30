@@ -1225,8 +1225,19 @@ class RedfishVirtualMediaBoot(base.BootInterface):
         node = task.node
 
         boot_option = deploy_utils.get_boot_option(node)
-        concurrent = (boot_option == 'ramdisk'
-                      and bool(node.instance_info.get('configdrive')))
+        concurrent = (boot_option == 'ramdisk' and (
+            node.instance_info.get('ramdisk_configuration_required') is True
+            or 'ramdisk_virtual_media' in node.driver_internal_info))
+        if concurrent and not node.instance_info.get('configdrive'):
+            raise exception.InstanceDeployFailure(
+                _('Required configuration media is missing for node %s')
+                % node.uuid)
+        if (not concurrent and boot_option == 'ramdisk'
+                and node.instance_info.get('configdrive')
+                and node.provision_state == states.ACTIVE):
+            # Older deployments have no identity records. Adoption must not
+            # replace their live media or invent ownership of an occupied slot.
+            return
         if concurrent and node.provision_state == states.ACTIVE:
             # Adoption must not replace bytes or interrupt a running guest.
             media = node.driver_internal_info.get('ramdisk_virtual_media', {})
@@ -1330,6 +1341,22 @@ class RedfishVirtualMediaBoot(base.BootInterface):
                 _('Cannot attach a configdrive to node %s, as it is not '
                   'supported in the driver.') % task.node.uuid)
 
+        if (task.node.instance_info.get('ramdisk_configuration_required')
+                is not True and 'ramdisk_virtual_media' not in
+                task.node.driver_internal_info):
+            # Keep the legacy path for existing callers, including deployments
+            # created before the durable media identity contract existed.
+            _eject_vmedia(task, managers, sushy.VIRTUAL_MEDIA_USBSTICK)
+            cd_ref = image_utils.prepare_configdrive_image(task, configdrive)
+            try:
+                _insert_vmedia(task, managers, cd_ref,
+                               sushy.VIRTUAL_MEDIA_USBSTICK)
+            except exception.InvalidParameterValue as exc:
+                raise exception.InstanceDeployFailure(
+                    _('Cannot attach configuration drive for node %(node)s: '
+                      '%(error)s') % {'node': task.node.uuid, 'error': exc})
+            return
+
         cd_ref = image_utils.prepare_configdrive_image(task, configdrive)
         # Persist the source/publication association before asking the BMC to
         # insert. It survives an interrupted InsertMedia response and is also
@@ -1362,7 +1389,8 @@ class RedfishVirtualMediaBoot(base.BootInterface):
 
         media = task.node.driver_internal_info.get('ramdisk_virtual_media')
         concurrent = (deploy_utils.get_boot_option(task.node) == 'ramdisk'
-                      and bool(task.node.instance_info.get('configdrive')))
+                      and task.node.instance_info.get(
+                          'ramdisk_configuration_required') is True)
         if media is not None or concurrent:
             owned = {media[key] for key in ('boot', 'configdrive')
                      if media and media.get(key)}

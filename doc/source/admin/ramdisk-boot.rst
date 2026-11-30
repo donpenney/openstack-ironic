@@ -47,6 +47,32 @@ are set in ``instance_info`` (without an ``image_source``), or when
 ``autodetect_deploy_interfaces`` configuration option. See
 :ref:`autodetect-deploy` for details.
 
+Required configuration media
+----------------------------
+
+A caller that requires configuration before ramdisk boot can set the boolean
+``instance_info.ramdisk_configuration_required`` to ``true`` and supply a
+configuration drive with the deploy request. The boot interface must advertise
+``ramdisk_boot_configdrive``. An unsupported interface or a missing configuration
+drive fails before the deployment powers on the instance. The configuration can
+be a prebuilt ISO with a guest-specific label and layout; it does not have to use
+the OpenStack metadata layout.
+
+For ``redfish-virtual-media``, this opt-in also enables durable ownership of the
+boot and configuration media. Both images must be inserted into separate
+compatible slots before boot. Occupied slots are preserved, and cleanup ejects
+only media recorded for that deployment. Adoption verifies the stored identity
+instead of replacing configuration in a running guest. Do not remove the
+controller's ``driver_internal_info.ramdisk_virtual_media`` state while the
+deployment is active.
+
+Callers that omit the opt-in retain the existing configuration-drive behavior,
+including warning-only handling for boot interfaces without configdrive support.
+Existing active ramdisk deployments without media identity records are left
+untouched during adoption and remain removable through their legacy cleanup
+path. Once a deployment has ownership records, those records remain authoritative
+until cleanup completes, even if the request flag is removed.
+
 Creating a ramdisk
 ------------------
 

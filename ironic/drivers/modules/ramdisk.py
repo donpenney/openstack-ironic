@@ -102,13 +102,21 @@ class RamdiskDeploy(agent_base.AgentBaseMixin, agent_base.HeartbeatMixin,
         deploy_utils.validate_capabilities(task.node)
 
     @staticmethod
-    def _validate_configdrive(task):
-        if (task.node.instance_info.get('configdrive')
-                and 'ramdisk_boot_configdrive' not in
-                task.driver.boot.capabilities):
+    def _validate_configdrive(task, deploying=False):
+        required = task.node.instance_info.get(
+            'ramdisk_configuration_required', False)
+        if not isinstance(required, bool):
             raise exception.InvalidParameterValue(
-                _('The requested configuration drive cannot be delivered '
+                _('ramdisk_configuration_required must be a boolean.'))
+        if not required:
+            return
+        if 'ramdisk_boot_configdrive' not in task.driver.boot.capabilities:
+            raise exception.InvalidParameterValue(
+                _('The required configuration drive cannot be delivered '
                   'by this ramdisk boot interface.'))
+        if deploying and not task.node.instance_info.get('configdrive'):
+            raise exception.InvalidParameterValue(
+                _('A configuration drive is required before ramdisk boot.'))
 
     @METRICS.timer('RamdiskDeploy.deploy')
     @base.deploy_step(priority=100)
@@ -116,7 +124,18 @@ class RamdiskDeploy(agent_base.AgentBaseMixin, agent_base.HeartbeatMixin,
     def deploy(self, task):
         # Validate again here: configdrive can arrive with the deploy request,
         # after the earlier node validation. Never silently boot without it.
-        self._validate_configdrive(task)
+        self._validate_configdrive(task, deploying=True)
+        if (task.node.instance_info.get('configdrive')
+                and 'ramdisk_boot_configdrive' not in
+                task.driver.boot.capabilities):
+            # Preserve the established warning-only behavior for consumers
+            # that did not request mandatory configuration delivery.
+            LOG.warning('A configuration drive is present in the ramdisk '
+                        'deployment request of node %(node)s with boot '
+                        'interface %(drv)s. The configuration drive will be '
+                        'ignored for this deployment.',
+                        {'node': task.node,
+                         'drv': task.node.get_interface('boot')})
         manager_utils.node_power_action(task, states.POWER_OFF)
         # Tenant networks must enable connectivity to the boot
         # location, as reboot() can otherwise be very problematic.
