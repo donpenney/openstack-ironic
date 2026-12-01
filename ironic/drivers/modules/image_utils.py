@@ -39,6 +39,7 @@ from ironic.drivers.modules import boot_mode_utils
 from ironic.drivers.modules import deploy_utils
 from ironic.drivers.modules import image_cache
 from ironic.drivers.modules import inspect_utils
+from ironic.drivers.modules import ramdisk_media
 from ironic.drivers import utils as driver_utils
 from ironic.objects.node import Node
 
@@ -114,7 +115,8 @@ class ImageHandler(object):
         LOG.debug('Removed image %(name)s for node %(node)s',
                   {'node': node.uuid, 'name': name})
 
-    def publish_image(self, image_file, object_name, node_http_url=None):
+    def publish_image(self, image_file, object_name, node_http_url=None,
+                      atomic=False):
         """Make image file downloadable.
 
         Depending on ironic settings, pushes given file into Swift or copies
@@ -130,6 +132,10 @@ class ImageHandler(object):
         """
         if node_http_url:
             self._publisher.root_url = node_http_url
+        if atomic and isinstance(
+                self._publisher, image_publisher.LocalPublisher):
+            return self._publisher.publish(
+                image_file, object_name, atomic=True)
         return self._publisher.publish(image_file, object_name)
 
 
@@ -157,6 +163,8 @@ def _get_name(node, prefix='', suffix=''):
         name = "%s-%s" % (prefix, node.uuid)
     else:
         name = node.uuid
+    if prefix in ('boot', 'configdrive') and ramdisk_media.requested(node):
+        name += "-" + ramdisk_media.media_id(node)
     return name + suffix
 
 
@@ -254,7 +262,7 @@ def cleanup_floppy_image(task):
                                           suffix='.img')
 
 
-def prepare_configdrive_image(task, content):
+def prepare_configdrive_image(task, content, atomic=False):
     """Prepare an image with configdrive.
 
     Decodes base64 contents and writes it into a disk image that can be
@@ -284,7 +292,9 @@ def prepare_configdrive_image(task, content):
                               == 'application/x-iso9660-image' else '')
                     return prepare_disk_image(task, tmpfile2.name,
                                               prefix='configdrive',
-                                              suffix=suffix)
+                                              suffix=suffix,
+                                              **({'atomic': True}
+                                                 if atomic else {}))
         else:
             comp_tmpfile_obj.write(base64.b64decode(content))
         comp_tmpfile_obj.seek(0)
@@ -295,10 +305,11 @@ def prepare_configdrive_image(task, content):
             shutil.copyfileobj(gz, image_tmpfile_obj)
             image_tmpfile_obj.flush()
             return prepare_disk_image(task, image_tmpfile_obj.name,
-                                      prefix='configdrive')
+                                      prefix='configdrive',
+                                      **({'atomic': True} if atomic else {}))
 
 
-def prepare_disk_image(task, content, prefix=None, suffix=''):
+def prepare_disk_image(task, content, prefix=None, suffix='', atomic=False):
     """Prepare an image with the given content.
 
     If content is already an HTTP URL, return it unchanged.
@@ -318,7 +329,8 @@ def prepare_disk_image(task, content, prefix=None, suffix=''):
 
     img_handler = ImageHandler(task.node.driver)
     if isinstance(content, str):
-        image_url = img_handler.publish_image(content, object_name)
+        image_url = img_handler.publish_image(
+            content, object_name, **({'atomic': True} if atomic else {}))
     else:
         with tempfile.NamedTemporaryFile(
                 dir=CONF.tempdir, suffix='.img') as image_tmpfile_obj:
@@ -328,7 +340,9 @@ def prepare_disk_image(task, content, prefix=None, suffix=''):
             image_tmpfile = image_tmpfile_obj.name
             node_http_url = task.node.driver_info.get("external_http_url")
             image_url = img_handler.publish_image(image_tmpfile, object_name,
-                                                  node_http_url)
+                                                  node_http_url,
+                                                  **({'atomic': True}
+                                                     if atomic else {}))
 
     LOG.debug("Created a disk image %(name)s for node %(node)s, "
               "exposed as URL %(url)s", {'node': task.node.uuid,
@@ -354,7 +368,7 @@ def cleanup_disk_image(task, prefix=None):
 # FIXME(dtantsur): file_name is not node-specific, we should probably replace
 # it with a prefix/suffix pair and pass to _get_name
 def prepare_remote_image(task, image_url, file_name='boot.iso',
-                         download_source='local', cache=None):
+                         download_source='local', cache=None, atomic=False):
     """Generic function for publishing remote images.
 
     Given the image provided by the user, generate a URL to pass to the BMC
@@ -411,7 +425,9 @@ def prepare_remote_image(task, image_url, file_name='boot.iso',
         cache.fetch_image(image_url, tmp_file,
                           ctx=task.context, force_raw=False)
         node_http_url = task.node.driver_info.get("external_http_url")
-        return img_handler.publish_image(tmp_file, file_name, node_http_url)
+        return img_handler.publish_image(
+            tmp_file, file_name, node_http_url,
+            **({'atomic': True} if atomic else {}))
 
 
 def cleanup_remote_image(task, file_name):
@@ -421,7 +437,7 @@ def cleanup_remote_image(task, file_name):
 
 def _prepare_iso_image(task, kernel_href, ramdisk_href,
                        bootloader_href=None, root_uuid=None, params=None,
-                       base_iso=None, inject_files=None):
+                       base_iso=None, inject_files=None, atomic=False):
     """Prepare an ISO to boot the node.
 
     Build bootable ISO out of `kernel_href` and `ramdisk_href` (and
@@ -457,7 +473,11 @@ def _prepare_iso_image(task, kernel_href, ramdisk_href,
         and deploy_utils.get_boot_option(task.node) == 'ramdisk'
     )
 
-    if is_ramdisk_boot:
+    if ramdisk_media.requested(task.node):
+        # Preserve reproducible publication URLs on initial deploy and adopt.
+        # The BMC must not need to resolve a controller-internal source URL.
+        download_source = 'local'
+    elif is_ramdisk_boot:
         download_source = (i_info.get('ramdisk_image_download_source')
                            or CONF.deploy.ramdisk_image_download_source)
     else:
@@ -476,7 +496,8 @@ def _prepare_iso_image(task, kernel_href, ramdisk_href,
                   'iso': base_iso})
         return prepare_remote_image(task, base_iso,
                                     file_name=iso_object_name,
-                                    download_source=download_source)
+                                    download_source=download_source,
+                                    **({'atomic': True} if atomic else {}))
 
     img_handler = ImageHandler(task.node.driver)
 
@@ -539,7 +560,8 @@ def _prepare_iso_image(task, kernel_href, ramdisk_href,
         else:
             node_http_url = task.node.driver_info.get("external_http_url")
             image_url = img_handler.publish_image(
-                boot_iso_tmp_file, iso_object_name, node_http_url)
+                boot_iso_tmp_file, iso_object_name, node_http_url,
+                **({'atomic': True} if atomic else {}))
 
     LOG.debug("Created ISO %(name)s in object store for node %(node)s, "
               "exposed as temporary URL "
@@ -700,7 +722,7 @@ def prepare_deploy_iso(task, params, mode, d_info):
     return prepare_iso_image(inject_files=inject_files)
 
 
-def prepare_boot_iso(task, d_info, root_uuid=None):
+def prepare_boot_iso(task, d_info, root_uuid=None, atomic=False):
     """Prepare boot ISO image
 
     Build bootable ISO out of `[instance_info]/kernel`,
@@ -752,4 +774,5 @@ def prepare_boot_iso(task, d_info, root_uuid=None):
 
     return _prepare_iso_image(
         task, kernel_href, ramdisk_href, bootloader_href,
-        root_uuid=root_uuid, base_iso=base_iso)
+        root_uuid=root_uuid, base_iso=base_iso,
+        **({'atomic': True} if atomic else {}))

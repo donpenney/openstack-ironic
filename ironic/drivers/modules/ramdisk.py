@@ -27,6 +27,7 @@ from ironic.conductor import utils as manager_utils
 from ironic.drivers import base
 from ironic.drivers.modules import agent_base
 from ironic.drivers.modules import deploy_utils
+from ironic.drivers.modules import ramdisk_media
 
 LOG = logging.getLogger(__name__)
 
@@ -35,6 +36,26 @@ METRICS = metrics_utils.get_metrics_logger(__name__)
 
 class RamdiskDeploy(agent_base.AgentBaseMixin, agent_base.HeartbeatMixin,
                     base.DeployInterface):
+
+    def get_deploy_steps(self, task):
+        durable = ramdisk_media.requested(task.node)
+        steps = [dict(step) for step in super().get_deploy_steps(task)
+                 if durable or step['step'] != 'publish_media']
+        if durable:
+            for step in steps:
+                if step['step'] == 'publish_media':
+                    step['priority'] = 110
+            # Existing conductor hold/unhold semantics form the durable
+            # controller acknowledgement barrier, before insertion or boot.
+            steps.append({'interface': 'deploy', 'step': 'hold',
+                          'priority': 105, 'args': {}})
+        return steps
+
+    @base.deploy_step(priority=0)
+    @task_manager.require_exclusive_lock
+    def publish_media(self, task):
+        if ramdisk_media.requested(task.node):
+            task.driver.boot.publish_deployment_media(task)
 
     def get_properties(self):
         return {}
@@ -108,6 +129,24 @@ class RamdiskDeploy(agent_base.AgentBaseMixin, agent_base.HeartbeatMixin,
         if not isinstance(required, bool):
             raise exception.InvalidParameterValue(
                 _('ramdisk_configuration_required must be a boolean.'))
+        durable = ramdisk_media.requested(task.node)
+        if durable:
+            ramdisk_media.media_id(task.node)
+            ramdisk_media.validate_sources(task.node, configuration=deploying)
+            if not manager_utils.skip_automated_cleaning(task.node):
+                raise exception.InvalidParameterValue(
+                    _('Durable ramdisk media requires automated cleaning '
+                      'to be disabled'))
+            if 'ramdisk_durable_media' not in task.driver.boot.capabilities:
+                raise exception.InvalidParameterValue(
+                    _('Boot interface cannot preserve durable ramdisk media'))
+            if 'ramdisk_durable_media' not in getattr(
+                    task.driver.power, 'capabilities', []):
+                raise exception.InvalidParameterValue(
+                    _('Power interface cannot guard durable ramdisk media'))
+            if not required:
+                raise exception.InvalidParameterValue(
+                    _('Durable media requires mandatory configuration'))
         if not required:
             return
         if 'ramdisk_boot_configdrive' not in task.driver.boot.capabilities:
@@ -172,7 +211,9 @@ class RamdiskDeploy(agent_base.AgentBaseMixin, agent_base.HeartbeatMixin,
             # Resolve boot image info from Glance when only
             # image_source is provided (e.g. Nova path).
             self._resolve_image_info_from_glance(task)
-        if node.provision_state in (states.ACTIVE, states.UNRESCUING):
+        if (node.provision_state in (states.ACTIVE, states.UNRESCUING)
+                or (node.provision_state == states.ADOPTING
+                    and ramdisk_media.requested(node))):
             # In the event of takeover or unrescue.
             task.driver.boot.prepare_instance(task)
 

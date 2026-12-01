@@ -25,6 +25,7 @@ from ironic.conductor import task_manager
 from ironic.conductor import utils as cond_utils
 from ironic.conf import CONF
 from ironic.drivers import base
+from ironic.drivers.modules import ramdisk_media
 from ironic.drivers.modules.redfish import management as redfish_mgmt
 from ironic.drivers.modules.redfish import utils as redfish_utils
 
@@ -99,6 +100,8 @@ def _set_power_state(task, system, power_state, timeout=None):
 
 class RedfishPower(base.PowerInterface):
 
+    capabilities = ['ramdisk_durable_media']
+
     def get_properties(self):
         """Return the properties of the interface.
 
@@ -139,6 +142,9 @@ class RedfishPower(base.PowerInterface):
         :raises: RedfishConnectionError when it fails to connect to Redfish
         :raises: RedfishError on an error from the Sushy library
         """
+        if (power_state in (states.POWER_ON, states.SOFT_REBOOT, states.REBOOT)
+                and ramdisk_media.requested(task.node)):
+            task.driver.boot.validate_deployment_media(task)
         system = redfish_utils.get_system(task.node)
 
         if (power_state in (states.POWER_ON, states.SOFT_REBOOT, states.REBOOT)
@@ -207,6 +213,9 @@ class RedfishPower(base.PowerInterface):
         :raises: RedfishConnectionError when it fails to connect to Redfish
         :raises: RedfishError on an error from the Sushy library
         """
+        if ramdisk_media.requested(task.node):
+            # Validate before the first power-off as well as the later boot.
+            task.driver.boot.validate_deployment_media(task)
         system = redfish_utils.get_system(task.node)
         current_power_state = GET_POWER_STATE_MAP.get(system.power_state)
 

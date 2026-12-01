@@ -81,6 +81,7 @@ from ironic.drivers.modules import deploy_utils
 from ironic.drivers.modules import image_cache
 from ironic.drivers.modules import image_utils
 from ironic.drivers.modules import inspect_utils
+from ironic.drivers.modules import ramdisk_media
 from ironic import objects
 from ironic.objects import base as objects_base
 from ironic.objects import fields
@@ -1502,6 +1503,26 @@ class ConductorManager(base_manager.BaseConductorManager):
                                                  states.SERVICEHOLD,
                                                  states.SERVICEFAIL)):
                 self._do_abort(task)
+                return
+
+            if (action == states.VERBS['unhold']
+                    and ramdisk_media.publication_hold(node)):
+                # No IPA is running at this pre-boot barrier. Resume the
+                # conductor directly instead of waiting for a heartbeat.
+                try:
+                    if node.instance_info.get('ramdisk_media_cleanup') is True:
+                        raise exception.InvalidParameterValue(
+                            _('Cannot resume media during teardown'))
+                    ramdisk_media.acknowledged(node)
+                except exception.IronicException as exc:
+                    raise exception.InvalidParameterValue(str(exc))
+                if node.provision_state == states.DEPLOYHOLD:
+                    task.process_event('unhold')
+                # A repeated unhold recovers a crash between these two events.
+                task.process_event(
+                    'resume', callback=self._spawn_worker,
+                    call_args=(deployments.continue_node_deploy, task),
+                    err_handler=utils.provisioning_error_handler)
                 return
 
             if (action == states.VERBS['unhold']

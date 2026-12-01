@@ -73,6 +73,66 @@ untouched during adoption and remain removable through their legacy cleanup
 path. Once a deployment has ownership records, those records remain authoritative
 until cleanup completes, even if the request flag is removed.
 
+Controller-persisted media ownership
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For recovery beyond Ironic's database, a cooperating controller can additionally
+set ``instance_info.ramdisk_media_ownership_version`` to integer ``1`` and supply
+a UUID ``instance_info.ramdisk_media_id`` unique to the deployment. Mandatory
+configuration remains enabled. This protocol requires disabled automated
+cleaning and boot and power interfaces advertising ``ramdisk_durable_media``;
+the Redfish virtual-media boot and Redfish power interfaces implement it.
+Other consumers retain the existing behavior above. This version requires
+prebuilt HTTP(S) boot/configuration sources and stable local HTTP(S)
+publications; expiring Swift publication URLs are rejected. Boot images are
+cached locally so the BMC does not need to resolve controller-internal names.
+Local publication uses atomic replacement, preserving open readers if files
+must be restored. If hard-linking from cache is unavailable, allow space for a
+staging copy. Interrupted staging files are removed during deployment cleanup.
+
+The ramdisk deploy interface publishes the images, then enters the existing
+``deploy hold`` state before insertion or power-on. The non-secret
+``driver_internal_info.ramdisk_virtual_media.identity`` describes the node and
+deployment UUIDs and the SHA-256 fingerprints of both source URLs and both
+published URLs. Raw configdrive URLs continue to be redacted in API responses.
+These fingerprints identify URLs and ownership; they are not content checksums.
+The caller remains responsible for immutable, verified source artifacts.
+
+The controller must persist the identity outside Ironic, bound to the host and
+configuration resource, before copying it to
+``instance_info.ramdisk_media_identity`` and requesting ``unhold``. Ironic
+rejects an unacknowledged or changed identity before insertion or boot. Power-on
+and reboot requests are guarded as well; power-off is always available.
+Publication names include the node and deployment UUIDs, and re-registration
+must preserve both identifiers.
+
+While at this publication barrier, the node API permits only the matching
+identity acknowledgement and a ``ramdisk_media_cleanup=true`` update. Other
+fields remain protected. Unhold explicitly schedules the next conductor deploy
+step without waiting for an agent heartbeat. A repeated unhold can recover an
+interruption before scheduling. Cancel a held deployment with ``abort`` so
+teardown runs without executing the pending boot step. These exceptions do not
+change the API or heartbeat behavior of other held deployments.
+
+After database loss, the controller restores frozen boot/configuration inputs
+and the persisted identity before adoption. For an already running guest,
+Ironic verifies the mounted identities and republishes the same sources without
+changing media, boot order or power. For a powered-off guest, it can complete a
+partial insertion. If publication URLs cannot be reproduced, recovery fails
+rather than replacing a running deployment's media.
+
+For teardown, set ``instance_info.ramdisk_media_cleanup`` to ``true`` before
+adoption. This recovers ownership without fetching sources or inserting media.
+Only media matching the acknowledged publication fingerprints is ejected;
+unknown slot state prevents release and unrelated media is preserved. Repeated
+cleanup retains the ownership proof until normal Ironic cleanup clears the
+instance information. The controller must independently confirm power-off and
+media release before discarding its durable record.
+
+This protocol requires matching controller and Ironic implementations. A
+prototype deployment without an externally persisted identity cannot recover
+lost ownership by treating occupied virtual media as its own.
+
 Creating a ramdisk
 ------------------
 

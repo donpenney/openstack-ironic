@@ -54,6 +54,7 @@ from ironic.conductor import steps as conductor_steps
 import ironic.conf
 from ironic.drivers import base as driver_base
 from ironic.drivers.modules import inspect_utils
+from ironic.drivers.modules import ramdisk_media
 from ironic import objects
 
 
@@ -1279,7 +1280,10 @@ class NodeStatesController(rest.RestController):
         # validation.
         m = state_machine.machine.copy()
         m.initialize(rpc_node.provision_state)
-        if not m.is_actionable_event(ir_states.VERBS.get(target, target)):
+        resuming_media = (target == ir_states.VERBS['unhold']
+                          and ramdisk_media.publication_hold(rpc_node))
+        if (not m.is_actionable_event(ir_states.VERBS.get(target, target))
+                and not resuming_media):
             # Normally, we let the task manager recognize and deal with
             # NodeLocked exceptions. However, that isn't done until the RPC
             # calls below.
@@ -3236,7 +3240,8 @@ class NodesController(rest.RestController):
         # Check if node is transitioning state, although nodes in some states
         # can be updated.
         elif (rpc_node.target_provision_state and rpc_node.provision_state
-              not in ir_states.UPDATE_ALLOWED_STATES):
+              not in ir_states.UPDATE_ALLOWED_STATES
+              and not ramdisk_media.allows_held_update(rpc_node, patch)):
             msg = _("Node %s can not be updated while a state transition "
                     "is in progress.")
             raise exception.ClientSideError(

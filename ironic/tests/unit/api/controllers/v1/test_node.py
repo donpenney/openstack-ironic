@@ -47,6 +47,7 @@ from ironic.conductor import rpcapi
 from ironic.conductor import steps as conductor_steps
 from ironic.conf import CONF
 from ironic.drivers.modules import inspect_utils
+from ironic.drivers.modules import ramdisk_media
 from ironic import objects
 from ironic.objects import fields as obj_fields
 from ironic import tests as tests_root
@@ -996,14 +997,26 @@ class TestListNodes(test_api_base.BaseApiTest):
         self.assertEqual('******', dii['agent_secret_token_pregenerated'])
 
     def test_get_ramdisk_media_fingerprints_preserve_redaction(self):
+        identity = {
+            'version': 1,
+            'node_uuid': '33ce8659-7400-4c68-9535-d10766f07a58',
+            'media_id': 'dfc1dc07-cd2f-41fe-b41c-46cf5e74bf38',
+            'boot_source_sha256': 'c' * 64,
+            'configuration_source_sha256': 'a' * 64,
+            'boot_media_sha256': 'd' * 64,
+            'configuration_media_sha256': 'b' * 64,
+        }
         node = obj_utils.create_test_node(
             self.context,
             instance_info={
                 'configdrive': 'https://images.example.com/private.iso',
                 'ramdisk_configuration_required': True,
+                'ramdisk_media_ownership_version': 1,
+                'ramdisk_media_identity': identity,
             },
             driver_internal_info={
                 'ramdisk_virtual_media': {
+                    'identity': identity,
                     'configdrive': 'https://images.example.com/private.iso',
                     'configdrive_source': 'https://user:password@example.com/',
                     'configuration_source_sha256': 'a' * 64,
@@ -1021,6 +1034,9 @@ class TestListNodes(test_api_base.BaseApiTest):
         self.assertEqual('******', media['configdrive_source'])
         self.assertEqual('a' * 64, media['configuration_source_sha256'])
         self.assertEqual('b' * 64, media['configuration_media_sha256'])
+        self.assertEqual(identity, media['identity'])
+        self.assertEqual(identity,
+                         response['instance_info']['ramdisk_media_identity'])
 
     def test_get_disable_power_off_fields(self):
         node = obj_utils.create_test_node(self.context,
@@ -3684,6 +3700,96 @@ class TestPatch(test_api_base.BaseApiTest):
                                          'op': 'add'}])
             self.assertEqual('application/json', response.content_type)
             self.assertEqual(http_client.OK, response.status_code)
+
+    def _publication_hold_node(self, state=states.DEPLOYHOLD):
+        node = obj_utils.create_test_node(
+            self.context, uuid=uuidutils.generate_uuid(),
+            deploy_interface='ramdisk', provision_state=state,
+            target_provision_state=states.ACTIVE,
+            deploy_step={'interface': 'deploy', 'step': 'hold'},
+            instance_info={ramdisk_media.VERSION: 1,
+                           'ramdisk_media_id': uuidutils.generate_uuid(),
+                           'boot_iso': 'https://source/boot.iso',
+                           'configdrive': 'https://source/config.iso'})
+        identity = ramdisk_media.publication_identity(
+            node, 'https://published/boot.iso', 'https://published/config.iso')
+        node.set_driver_internal_info(ramdisk_media.RECORD,
+                                      {'identity': identity})
+        node.save()
+        return node, identity
+
+    def test_publication_hold_accepts_ack_and_cleanup(self):
+        for state in (states.DEPLOYHOLD, states.DEPLOYWAIT):
+            node, identity = self._publication_hold_node(state)
+
+            def persist(api, context, changed, topic, reset):
+                changed.save()
+                return changed
+
+            self.mock_update_node.side_effect = persist
+            response = self.patch_json(
+                '/nodes/%s' % node.uuid,
+                [{'op': 'add',
+                  'path': '/instance_info/' + ramdisk_media.IDENTITY,
+                  'value': identity},
+                 {'op': 'add', 'path': '/instance_info/ramdisk_media_cleanup',
+                  'value': True}],
+                headers={api_base.Version.string: '1.93'})
+            self.assertEqual(http_client.OK, response.status_code)
+            node.refresh()
+            self.assertEqual(identity,
+                             node.instance_info[ramdisk_media.IDENTITY])
+            self.assertIs(True, node.instance_info['ramdisk_media_cleanup'])
+
+    def test_publication_hold_rejects_unrelated_or_changed_inputs(self):
+        node, identity = self._publication_hold_node()
+        invalid = [
+            [{'op': 'add', 'path': '/instance_info/boot_iso',
+              'value': 'https://different/boot.iso'}],
+            [{'op': 'add', 'path': '/extra/foo', 'value': 'bar'}],
+            [{'op': 'add', 'path': '/instance_info', 'value': {}}],
+            [{'op': 'add', 'path': '/instance_info/ramdisk_media_cleanup',
+              'value': False}],
+            [{'op': 'remove',
+              'path': '/instance_info/' + ramdisk_media.VERSION}],
+            [{'op': 'add',
+              'path': '/instance_info/' + ramdisk_media.IDENTITY,
+              'value': dict(identity, boot_media_sha256='f' * 64)}],
+            [{'op': 'add',
+              'path': '/instance_info/' + ramdisk_media.IDENTITY,
+              'value': identity},
+             {'op': 'add', 'path': '/extra/foo', 'value': 'bar'}],
+        ]
+        for patch in invalid:
+            response = self.patch_json(
+                '/nodes/%s' % node.uuid, patch,
+                headers={api_base.Version.string: '1.93'}, expect_errors=True)
+            self.assertEqual(http_client.CONFLICT, response.status_code)
+        self.mock_update_node.assert_not_called()
+
+    def test_publication_hold_does_not_relax_other_deployments(self):
+        for variant in ('legacy', 'other step', 'no step',
+                        'other interface', 'deploying'):
+            node, identity = self._publication_hold_node()
+            if variant == 'legacy':
+                node.instance_info = {}
+            elif variant == 'other step':
+                node.deploy_step = {'interface': 'deploy', 'step': 'other'}
+            elif variant == 'no step':
+                node.deploy_step = None
+            elif variant == 'other interface':
+                node.deploy_interface = 'direct'
+            else:
+                node.provision_state = states.DEPLOYING
+            node.save()
+            response = self.patch_json(
+                '/nodes/%s' % node.uuid,
+                [{'op': 'add',
+                  'path': '/instance_info/' + ramdisk_media.IDENTITY,
+                  'value': identity}],
+                headers={api_base.Version.string: '1.93'}, expect_errors=True)
+            self.assertEqual(http_client.CONFLICT, response.status_code)
+        self.mock_update_node.assert_not_called()
 
     def test_update_network_interface(self):
         node = obj_utils.create_test_node(self.context,
@@ -7022,6 +7128,22 @@ ORHMKeXMO8fcK0By7CiMKwHSXCoEQgfQhWwpMdSsO8LgHCjh87DQc= """
         mock_dpa.assert_called_once_with(mock.ANY, mock.ANY, self.node.uuid,
                                          states.VERBS['abort'],
                                          'test-topic')
+
+    @mock.patch.object(rpcapi.ConductorAPI, 'do_provisioning_action',
+                       autospec=True)
+    def test_unhold_interrupted_publication_barrier(self, mock_dpa):
+        self.node.provision_state = states.DEPLOYWAIT
+        self.node.target_provision_state = states.ACTIVE
+        self.node.deploy_interface = 'ramdisk'
+        self.node.deploy_step = {'interface': 'deploy', 'step': 'hold'}
+        self.node.instance_info = {ramdisk_media.VERSION: 1}
+        self.node.save()
+        ret = self.put_json('/nodes/%s/states/provision' % self.node.uuid,
+                            {'target': states.VERBS['unhold']},
+                            headers={api_base.Version.string: '1.93'})
+        self.assertEqual(http_client.ACCEPTED, ret.status_code)
+        mock_dpa.assert_called_once_with(mock.ANY, mock.ANY, self.node.uuid,
+                                         states.VERBS['unhold'], 'test-topic')
 
     @mock.patch.object(rpcapi.ConductorAPI, 'do_provisioning_action',
                        autospec=True)

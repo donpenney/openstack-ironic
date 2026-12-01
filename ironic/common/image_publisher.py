@@ -11,9 +11,11 @@
 #    under the License.
 
 import abc
+import glob
 import os
 import os.path
 import shutil
+import tempfile
 from urllib import parse as urlparse
 
 from oslo_log import log
@@ -70,7 +72,7 @@ class LocalPublisher(AbstractPublisher):
         self.file_permission = file_permission
         self.dir_permission = dir_permission
 
-    def publish(self, source_path, file_name=None):
+    def publish(self, source_path, file_name=None, atomic=False):
         if not file_name:
             file_name = os.path.basename(source_path)
 
@@ -83,6 +85,27 @@ class LocalPublisher(AbstractPublisher):
             os.mkdir(public_dir, self.dir_permission)
 
         published_file = os.path.join(public_dir, file_name)
+        if atomic:
+            # Never truncate an ISO that an existing guest may still read.
+            # Existing open descriptors keep their original inode on replace.
+            with tempfile.TemporaryDirectory(
+                    dir=public_dir, prefix='.' + file_name + '.') as stage:
+                staged = os.path.join(stage, file_name)
+                try:
+                    os.link(source_path, staged)
+                except OSError:
+                    shutil.copyfile(source_path, staged)
+                os.chmod(staged, self.file_permission)
+                try:
+                    utils.execute(
+                        '/usr/sbin/restorecon', '-i', '-R', public_dir)
+                except FileNotFoundError:
+                    LOG.debug('restorecon is unavailable for %s', public_dir)
+                os.replace(staged, published_file)
+            if self.image_subdir:
+                return os.path.join(
+                    self.root_url, self.image_subdir, file_name)
+            return os.path.join(self.root_url, file_name)
 
         try:
             os.link(source_path, published_file)
@@ -124,6 +147,12 @@ class LocalPublisher(AbstractPublisher):
         published_file = os.path.join(
             CONF.deploy.http_root, self.image_subdir, file_name)
         utils.unlink_without_raise(published_file)
+        # Remove only this publication's staging directories left by a crash.
+        pattern = os.path.join(os.path.dirname(published_file),
+                               glob.escape('.' + file_name + '.') + '*')
+        for stage in glob.glob(pattern):
+            if os.path.isdir(stage) and not os.path.islink(stage):
+                shutil.rmtree(stage)
 
 
 class SwiftPublisher(AbstractPublisher):

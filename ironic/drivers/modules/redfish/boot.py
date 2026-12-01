@@ -32,6 +32,7 @@ from ironic.drivers import base
 from ironic.drivers.modules import boot_mode_utils
 from ironic.drivers.modules import deploy_utils
 from ironic.drivers.modules import image_utils
+from ironic.drivers.modules import ramdisk_media
 from ironic.drivers.modules.redfish import utils as redfish_utils
 from ironic.drivers import utils as driver_utils
 
@@ -388,6 +389,50 @@ def _eject_deployment_media(task, managers, owned_urls):
             device.refresh(force=True)
             if device.inserted is not False:
                 raise exception.TemporaryFailure()
+
+
+def _durable_devices(task, managers):
+    devices = _deployment_media(task, managers)
+    for device in devices:
+        device.refresh(force=True)
+        if (device.inserted is not False
+                and (device.inserted is not True or not device.image)):
+            raise exception.InstanceDeployFailure(
+                _('Cannot identify inserted durable deployment media'))
+    return devices
+
+
+def _owned_media_hashes(identity):
+    return {identity['boot_media_sha256'],
+            identity['configuration_media_sha256']}
+
+
+@tenacity.retry(
+    retry=tenacity.retry_if_exception_type(exception.TemporaryFailure),
+    stop=tenacity.stop_after_attempt(10), wait=tenacity.wait_fixed(3),
+    reraise=True)
+def _eject_durable_media(task, managers, identity):
+    devices = _durable_devices(task, managers)
+    owned = _owned_media_hashes(identity)
+    for device in devices:
+        if (device.inserted is True
+                and ramdisk_media.fingerprint(device.image) in owned):
+            device.eject_media()
+            device.refresh(force=True)
+            if device.inserted is not False:
+                raise exception.TemporaryFailure()
+
+
+@tenacity.retry(
+    retry=tenacity.retry_if_exception_type(exception.TemporaryFailure),
+    stop=tenacity.stop_after_attempt(10), wait=tenacity.wait_fixed(3),
+    reraise=True)
+def _wait_for_durable_media(task, managers, identity):
+    inserted = {ramdisk_media.fingerprint(device.image)
+                for device in _durable_devices(task, managers)
+                if device.inserted is True}
+    if not _owned_media_hashes(identity).issubset(inserted):
+        raise exception.TemporaryFailure()
 
 
 @tenacity.retry(
@@ -940,7 +985,7 @@ class RedfishVirtualMediaBoot(base.BootInterface):
     """
 
     capabilities = ['iscsi_volume_boot', 'ramdisk_boot',
-                    'ramdisk_boot_configdrive']
+                    'ramdisk_boot_configdrive', 'ramdisk_durable_media']
 
     def get_properties(self):
         """Return the properties of the interface.
@@ -1049,6 +1094,11 @@ class RedfishVirtualMediaBoot(base.BootInterface):
         :raises: InvalidParameterValue on malformed parameter(s)
         :raises: MissingParameterValue on missing parameter(s)
         """
+        if (ramdisk_media.requested(task.node)
+                and task.node.instance_info.get('ramdisk_media_cleanup')
+                is not True and CONF.redfish.use_swift):
+            raise exception.InvalidParameterValue(
+                _('Durable media requires stable local HTTP publications'))
         self._validate_driver_info(task)
         self._validate_instance_info(task)
 
@@ -1224,6 +1274,10 @@ class RedfishVirtualMediaBoot(base.BootInterface):
         """
         node = task.node
 
+        if ramdisk_media.requested(node):
+            self._prepare_durable_media(task)
+            return
+
         boot_option = deploy_utils.get_boot_option(node)
         concurrent = (boot_option == 'ramdisk' and (
             node.instance_info.get('ramdisk_configuration_required') is True
@@ -1331,6 +1385,87 @@ class RedfishVirtualMediaBoot(base.BootInterface):
                   "%(device)s", {'node': task.node.uuid,
                                  'device': boot_devices.CDROM})
 
+    def publish_deployment_media(self, task):
+        """Publish immutable media without changing any BMC state."""
+        node = task.node
+        if CONF.redfish.use_swift:
+            raise exception.InvalidParameterValue(
+                _('Durable media requires stable local HTTP publications'))
+        if not node.instance_info.get('boot_iso'):
+            raise exception.InvalidParameterValue(
+                _('Durable media requires a prebuilt boot ISO'))
+        if not node.instance_info.get('configdrive'):
+            raise exception.InstanceDeployFailure(
+                _('Required configuration media is missing for node %s')
+                % node.uuid)
+        ramdisk_media.media_id(node)
+        ramdisk_media.validate_sources(node)
+        boot_url = image_utils.prepare_boot_iso(
+            task, _parse_deploy_info(node), atomic=True)
+        config_url = image_utils.prepare_configdrive_image(
+            task, node.instance_info['configdrive'], atomic=True)
+        identity = ramdisk_media.publication_identity(
+            node, boot_url, config_url)
+        previous = ramdisk_media.acknowledged(node, required=False)
+        if previous is not None and previous != identity:
+            raise exception.InstanceDeployFailure(
+                _('Republished media does not match durable ownership'))
+        record = {
+            'boot': boot_url, 'configdrive': config_url,
+            'configdrive_source': node.instance_info['configdrive'],
+            'configuration_source_sha256':
+                identity['configuration_source_sha256'],
+            'configuration_media_sha256':
+                identity['configuration_media_sha256'],
+            'identity': identity, 'acknowledged': previous is not None,
+        }
+        node.set_driver_internal_info(ramdisk_media.RECORD, record)
+        node.save()
+        return record
+
+    def validate_deployment_media(self, task):
+        if task.node.instance_info.get('ramdisk_media_cleanup') is True:
+            raise exception.InstanceDeployFailure(
+                _('Cannot boot a durable deployment during teardown'))
+        identity = ramdisk_media.acknowledged(task.node)
+        managers = redfish_utils.get_system(task.node).managers
+        _wait_for_durable_media(task, managers, identity)
+
+    def _prepare_durable_media(self, task):
+        node = task.node
+        if node.instance_info.get('ramdisk_media_cleanup') is True:
+            # A cancelled deployment may not have reached acknowledgement.
+            # Adopt for teardown without fetching sources or inventing proof;
+            # _eject_all requires empty slots when no proof exists.
+            identity = ramdisk_media.acknowledged(node, required=False)
+            if identity is not None:
+                node.set_driver_internal_info(ramdisk_media.RECORD, {
+                    'identity': identity, 'acknowledged': True})
+                node.save()
+            return
+        identity = ramdisk_media.acknowledged(node)
+        system = redfish_utils.get_system(node)
+        managers = system.managers
+        if (node.provision_state in (states.ACTIVE, states.ADOPTING)
+                and system.power_state == sushy.SYSTEM_POWER_STATE_ON):
+            _wait_for_durable_media(task, managers, identity)
+            # Restore lost publications without ejecting media, changing boot
+            # order, or issuing a power operation against a running guest.
+            self.publish_deployment_media(task)
+            return
+        if system.power_state != sushy.SYSTEM_POWER_STATE_OFF:
+            raise exception.InstanceDeployFailure(
+                _('Durable media preparation requires stable power state'))
+        record = self.publish_deployment_media(task)
+        boot_mode_utils.sync_boot_mode(task)
+        boot_mode_utils.configure_secure_boot_if_needed(task)
+        _insert_vmedia(task, managers, record['boot'], sushy.VIRTUAL_MEDIA_CD,
+                       preserve_existing=True)
+        _insert_vmedia(task, managers, record['configdrive'],
+                       sushy.VIRTUAL_MEDIA_USBSTICK, preserve_existing=True)
+        _wait_for_durable_media(task, managers, identity)
+        self._set_boot_device(task, boot_devices.CDROM, persistent=True)
+
     def _attach_configdrive(self, task, managers):
         configdrive = configdrive_utils.get_configdrive_image(task.node)
         if not configdrive:
@@ -1386,6 +1521,30 @@ class RedfishVirtualMediaBoot(base.BootInterface):
 
     def _eject_all(self, task):
         managers = redfish_utils.get_system(task.node).managers
+
+        if ramdisk_media.requested(task.node):
+            identity = ramdisk_media.acknowledged(task.node, required=False)
+            if identity is None:
+                # The hold barrier prevented this deployment inserting media.
+                # Do not invent ownership if another caller bypassed it.
+                devices = _deployment_media(task, managers)
+                for device in devices:
+                    device.refresh(force=True)
+                    if device.inserted is not False:
+                        raise exception.InstanceDeployFailure(
+                            _('Cannot release unacknowledged inserted media'))
+            else:
+                _eject_durable_media(task, managers, identity)
+                # Agent cleanup calls both clean_up_ramdisk and
+                # clean_up_instance. Preserve the acknowledged proof between
+                # them even if request flags were removed during teardown.
+                task.node.set_instance_info(ramdisk_media.IDENTITY, identity)
+                task.node.set_instance_info(ramdisk_media.VERSION, 1)
+            image_utils.cleanup_disk_image(task, prefix='configdrive')
+            image_utils.cleanup_iso_image(task)
+            task.node.del_driver_internal_info(ramdisk_media.RECORD)
+            task.node.save()
+            return
 
         media = task.node.driver_internal_info.get('ramdisk_virtual_media')
         concurrent = (deploy_utils.get_boot_option(task.node) == 'ramdisk'
