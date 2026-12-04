@@ -96,6 +96,182 @@ class DurableMediaTestCase(db_base.DbTestCase):
             driver_info=db_utils.get_test_redfish_info(), instance_info=info,
             driver_internal_info={}, automated_clean=False)
 
+    @mock.patch.object(boot_mode_utils, 'configure_secure_boot_if_needed',
+                       autospec=True)
+    @mock.patch.object(boot_mode_utils, 'sync_boot_mode', autospec=True)
+    @mock.patch.object(boot.RedfishVirtualMediaBoot, '_set_boot_device',
+                       autospec=True)
+    @mock.patch.object(boot, '_wait_for_durable_media', autospec=True)
+    @mock.patch.object(image_utils, 'ImageHandler', autospec=True)
+    @mock.patch.object(boot, '_insert_vmedia', autospec=True)
+    @mock.patch.object(boot, '_deployment_media', autospec=True)
+    @mock.patch.object(image_utils, 'prepare_configdrive_image', autospec=True)
+    @mock.patch.object(image_utils, 'prepare_boot_iso', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_inspection_iso_does_not_consume_a_preparation_slot(
+            self, mock_system, mock_boot, mock_config, mock_devices,
+            mock_insert, mock_publisher, mock_wait, mock_set_boot,
+            mock_sync, mock_secure):
+        agent_url = ('https://publisher.example.com/redfish/boot-%s.iso'
+                     % self.node.uuid)
+        agent = mock.Mock(inserted=True, image=agent_url)
+        empty = mock.Mock(inserted=False, image=None)
+        slots = [agent, empty]
+        agent.eject_media.side_effect = lambda: setattr(
+            agent, 'inserted', False)
+        mock_devices.return_value = slots
+        mock_system.return_value.power_state = sushy.SYSTEM_POWER_STATE_OFF
+        mock_boot.return_value = BOOT_MEDIA
+        mock_config.return_value = CONFIG_MEDIA
+
+        def insert(task, managers, image, media_type, **kwargs):
+            for slot in slots:
+                if slot.inserted is False:
+                    slot.image = image
+                    slot.inserted = True
+                    return
+            raise exception.InstanceDeployFailure('No free media slot')
+
+        mock_insert.side_effect = insert
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            self.acknowledge(task)
+            task.node.set_driver_internal_info('redfish_agent_iso', agent_url)
+            task.node.save()
+            task.driver.boot.prepare_instance(task)
+            task.node.refresh()
+            self.assertNotIn('redfish_agent_iso',
+                             task.node.driver_internal_info)
+        self.assertEqual({BOOT_MEDIA, CONFIG_MEDIA},
+                         {slot.image for slot in slots if slot.inserted})
+        agent.eject_media.assert_called_once_with()
+        empty.eject_media.assert_not_called()
+        mock_publisher.return_value.unpublish_image.assert_called_once_with(
+            'boot-%s.iso' % self.node.uuid)
+
+    @mock.patch.object(image_utils, 'ImageHandler', autospec=True)
+    @mock.patch.object(boot, '_deployment_media', autospec=True)
+    def test_retire_agent_media_preserves_unrelated_media(
+            self, mock_devices, mock_publisher):
+        agent_url = ('https://publisher.example.com/boot-%s.iso'
+                     % self.node.uuid)
+        agent = mock.Mock(inserted=True, image=agent_url)
+        foreign = mock.Mock(inserted=True, image='https://other/foreign.iso')
+        agent.eject_media.side_effect = lambda: setattr(
+            agent, 'inserted', False)
+        mock_devices.return_value = [agent, foreign]
+        system = mock.Mock(power_state=sushy.SYSTEM_POWER_STATE_OFF)
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.set_driver_internal_info('redfish_agent_iso', agent_url)
+            task.node.save()
+            task.driver.boot._retire_agent_media(task, system)
+        agent.eject_media.assert_called_once_with()
+        foreign.eject_media.assert_not_called()
+
+    @mock.patch.object(image_utils, 'ImageHandler', autospec=True)
+    @mock.patch.object(boot, '_deployment_media', autospec=True)
+    def test_retire_agent_media_requires_its_exact_record(
+            self, mock_devices, mock_publisher):
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            system = mock.Mock(power_state=sushy.SYSTEM_POWER_STATE_OFF)
+            task.driver.boot._retire_agent_media(task, system)
+            for value in ('', 'https://other/boot-someone-else.iso',
+                          'not-a-url', {'url': 'invalid'}):
+                task.node.set_driver_internal_info('redfish_agent_iso', value)
+                self.assertRaises(
+                    exception.InstanceDeployFailure,
+                    task.driver.boot._retire_agent_media, task, system)
+        mock_devices.assert_not_called()
+        mock_publisher.assert_not_called()
+
+    @mock.patch.object(image_utils, 'ImageHandler', autospec=True)
+    @mock.patch.object(boot, '_deployment_media', autospec=True)
+    def test_retire_agent_media_requires_power_off(
+            self, mock_devices, mock_publisher):
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.set_driver_internal_info(
+                'redfish_agent_iso',
+                'https://publisher.example.com/boot-%s.iso' % self.node.uuid)
+            self.assertRaises(
+                exception.InstanceDeployFailure,
+                task.driver.boot._retire_agent_media, task,
+                mock.Mock(power_state=sushy.SYSTEM_POWER_STATE_ON))
+        mock_devices.assert_not_called()
+        mock_publisher.assert_not_called()
+
+    @mock.patch.object(image_utils, 'ImageHandler', autospec=True)
+    @mock.patch.object(boot, '_deployment_media', autospec=True)
+    def test_retire_agent_media_releases_optional_agent_configuration(
+            self, mock_devices, mock_publisher):
+        urls = ['https://publisher.example.com/boot-%s.iso' % self.node.uuid,
+                'https://publisher.example.com/image-%s.img' % self.node.uuid]
+        devices = [mock.Mock(inserted=True, image=url) for url in urls]
+        for device in devices:
+            device.eject_media.side_effect = lambda d=device: setattr(
+                d, 'inserted', False)
+        mock_devices.return_value = devices
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.set_driver_internal_info('redfish_agent_iso', urls[0])
+            task.node.set_driver_internal_info('redfish_agent_config', urls[1])
+            task.node.save()
+            task.driver.boot._retire_agent_media(
+                task, mock.Mock(power_state=sushy.SYSTEM_POWER_STATE_OFF))
+            task.node.refresh()
+            self.assertNotIn('redfish_agent_iso',
+                             task.node.driver_internal_info)
+            self.assertNotIn('redfish_agent_config',
+                             task.node.driver_internal_info)
+        for device in devices:
+            device.eject_media.assert_called_once_with()
+        mock_publisher.return_value.unpublish_image.assert_has_calls([
+            mock.call('boot-%s.iso' % self.node.uuid),
+            mock.call('image-%s.img' % self.node.uuid)])
+
+    @mock.patch.object(image_utils, 'cleanup_iso_image', autospec=True)
+    @mock.patch.object(image_utils, 'cleanup_disk_image', autospec=True)
+    @mock.patch.object(image_utils, 'ImageHandler', autospec=True)
+    @mock.patch.object(boot, '_deployment_media', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_cancel_before_acknowledgement_releases_recorded_agent_media(
+            self, mock_system, mock_devices, mock_publisher,
+            mock_cleanup_config, mock_cleanup_boot):
+        agent_url = ('https://publisher.example.com/boot-%s.iso'
+                     % self.node.uuid)
+        agent = mock.Mock(inserted=True, image=agent_url)
+        agent.eject_media.side_effect = lambda: setattr(
+            agent, 'inserted', False)
+        mock_devices.return_value = [agent]
+        mock_system.return_value.power_state = sushy.SYSTEM_POWER_STATE_OFF
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.set_driver_internal_info('redfish_agent_iso', agent_url)
+            task.node.save()
+            task.driver.boot._eject_all(task)
+            task.node.refresh()
+            self.assertNotIn('redfish_agent_iso',
+                             task.node.driver_internal_info)
+        agent.eject_media.assert_called_once_with()
+
+    @mock.patch.object(image_utils, 'ImageHandler', autospec=True)
+    @mock.patch.object(boot, '_deployment_media', autospec=True)
+    def test_unknown_inserted_media_blocks_agent_retirement(
+            self, mock_devices, mock_publisher):
+        agent_url = ('https://publisher.example.com/boot-%s.iso'
+                     % self.node.uuid)
+        agent = mock.Mock(inserted=True, image=agent_url)
+        unknown = mock.Mock(inserted=True, image=None)
+        mock_devices.return_value = [agent, unknown]
+        with task_manager.acquire(self.context, self.node.uuid) as task:
+            task.node.set_driver_internal_info('redfish_agent_iso', agent_url)
+            task.node.save()
+            self.assertRaises(
+                exception.InstanceDeployFailure,
+                task.driver.boot._retire_agent_media, task,
+                mock.Mock(power_state=sushy.SYSTEM_POWER_STATE_OFF))
+            self.assertEqual(agent_url,
+                             task.node.driver_internal_info[
+                                 'redfish_agent_iso'])
+        agent.eject_media.assert_not_called()
+        mock_publisher.assert_not_called()
+
     def test_publish_hold_boot_order_is_opt_in(self):
         with task_manager.acquire(self.context, self.node.uuid) as task:
             steps = task.driver.deploy.get_deploy_steps(task)

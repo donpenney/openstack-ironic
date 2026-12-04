@@ -14,6 +14,7 @@
 #    under the License.
 
 import hashlib
+from urllib import parse as urlparse
 
 from oslo_log import log
 import sushy
@@ -42,6 +43,10 @@ LOG = log.getLogger(__name__)
 TRANSPORT_HTTP = 'HTTP'
 TRANSPORT_NFS = 'NFS'
 TRANSPORT_CIFS = 'CIFS'
+
+# Last Ironic-published agent media, available for a later ramdisk handoff.
+_AGENT_ISO = 'redfish_agent_iso'
+_AGENT_CONFIG = 'redfish_agent_config'
 
 REQUIRED_PROPERTIES = {
     'deploy_kernel': _("URL or Glance UUID of the deployment kernel. "
@@ -1184,6 +1189,9 @@ class RedfishVirtualMediaBoot(base.BootInterface):
             if removable:
                 floppy_ref = image_utils.prepare_floppy_image(
                     task, params=ramdisk_params)
+                if not CONF.redfish.use_swift:
+                    node.set_driver_internal_info(_AGENT_CONFIG, floppy_ref)
+                    node.save()
 
                 _eject_vmedia(task, managers, removable)
                 _insert_vmedia(task, managers, floppy_ref, removable)
@@ -1212,6 +1220,13 @@ class RedfishVirtualMediaBoot(base.BootInterface):
 
         iso_ref = image_utils.prepare_deploy_iso(task, ramdisk_params,
                                                  mode, d_info)
+        if (selected_protocol.upper() in ('HTTP', 'HTTPS')
+                and not CONF.redfish.use_swift):
+            # Fast-track cleanup deliberately leaves this medium inserted.
+            # Record its exact URL before insertion so a later durable live
+            # deployment can retire it without claiming unrelated media.
+            node.set_driver_internal_info(_AGENT_ISO, iso_ref)
+            node.save()
 
         username = None
         password = None
@@ -1457,6 +1472,7 @@ class RedfishVirtualMediaBoot(base.BootInterface):
             raise exception.InstanceDeployFailure(
                 _('Durable media preparation requires stable power state'))
         record = self.publish_deployment_media(task)
+        self._retire_agent_media(task, system)
         boot_mode_utils.sync_boot_mode(task)
         boot_mode_utils.configure_secure_boot_if_needed(task)
         _insert_vmedia(task, managers, record['boot'], sushy.VIRTUAL_MEDIA_CD,
@@ -1465,6 +1481,39 @@ class RedfishVirtualMediaBoot(base.BootInterface):
                        sushy.VIRTUAL_MEDIA_USBSTICK, preserve_existing=True)
         _wait_for_durable_media(task, managers, identity)
         self._set_boot_device(task, boot_devices.CDROM, persistent=True)
+
+    def _retire_agent_media(self, task, system):
+        node = task.node
+        records = []
+        for key, name in ((_AGENT_ISO, 'boot-%s.iso' % node.uuid),
+                          (_AGENT_CONFIG, 'image-%s.img' % node.uuid)):
+            previous = node.driver_internal_info.get(key)
+            if previous is None:
+                continue
+            try:
+                parsed = urlparse.urlsplit(previous)
+                if (not isinstance(previous, str)
+                        or parsed.scheme.lower() not in ('http', 'https')
+                        or not parsed.hostname
+                        or parsed.path.rsplit('/', 1)[-1] != name):
+                    raise ValueError()
+            except (AttributeError, TypeError, ValueError):
+                raise exception.InstanceDeployFailure(
+                    _('Recorded agent media does not belong to this node'))
+            records.append((key, previous, name))
+        if not records:
+            return
+        if system.power_state != sushy.SYSTEM_POWER_STATE_OFF:
+            raise exception.InstanceDeployFailure(
+                _('Retiring agent media requires confirmed power-off'))
+        _eject_deployment_media(task, system.managers,
+                                {url for _key, url, _name in records})
+        publisher = image_utils.ImageHandler(node.driver)
+        for _key, _url, name in records:
+            publisher.unpublish_image(name)
+        for key, _url, _name in records:
+            node.del_driver_internal_info(key)
+        node.save()
 
     def _attach_configdrive(self, task, managers):
         configdrive = configdrive_utils.get_configdrive_image(task.node)
@@ -1520,10 +1569,12 @@ class RedfishVirtualMediaBoot(base.BootInterface):
                   '%(error)s') % {'node': task.node.uuid, 'error': exc})
 
     def _eject_all(self, task):
-        managers = redfish_utils.get_system(task.node).managers
+        system = redfish_utils.get_system(task.node)
+        managers = system.managers
 
         if ramdisk_media.requested(task.node):
             identity = ramdisk_media.acknowledged(task.node, required=False)
+            self._retire_agent_media(task, system)
             if identity is None:
                 # The hold barrier prevented this deployment inserting media.
                 # Do not invent ownership if another caller bypassed it.

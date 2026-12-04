@@ -608,6 +608,11 @@ class RedfishVirtualMediaBootTestCase(db_base.DbTestCase):
                 task, managers, 'image-url', sushy.VIRTUAL_MEDIA_CD,
                 username=None, password=None)
 
+            task.node.refresh()
+            self.assertEqual(
+                'image-url',
+                task.node.driver_internal_info['redfish_agent_iso'])
+
             token = task.node.driver_internal_info['agent_secret_token']
             self.assertTrue(token)
 
@@ -806,6 +811,10 @@ class RedfishVirtualMediaBootTestCase(db_base.DbTestCase):
             mock_prepare_deploy_iso.return_value = 'cd-image-url'
 
             task.driver.boot.prepare_ramdisk(task, {})
+            task.node.refresh()
+            self.assertEqual('floppy-image-url',
+                             task.node.driver_internal_info[
+                                 'redfish_agent_config'])
 
             mock_node_power_action.assert_called_once_with(
                 task, states.POWER_OFF)
